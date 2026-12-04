@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Guesty API Link Connect - Unit Pages
  * Description: Add-on for Guesty API Link Connect. Automatically generates dedicated, SEO-friendly landing pages with real-time calendar validation for each imported unit.
- * Version: 4.36.0
+ * Version: 4.36.2
  * Author: Christopher E
  */
 
@@ -656,11 +656,12 @@ class Guesty_ALC_Unit_Pages {
         $unit_id = trim(sanitize_text_field($_POST['unit_id'] ?? ''));
         if (empty($unit_id)) wp_send_json_error(['message' => 'Missing Unit ID']);
 
-        // Cache calendar blocks for 15 minutes to eliminate Guesty 429 rate limits
-        $cache_key = 'guesty_cal_blocked_v4_' . md5($unit_id);
-        $cached_blocks = get_transient($cache_key);
-        if (false !== $cached_blocks) {
-            wp_send_json_success(['blocked_dates' => $cached_blocks]);
+        // Cache calendar blocks + daily prices for 15 minutes to eliminate Guesty 429 rate limits
+        $markup_pct = (float) get_option('guesty_channel_markup', 0);
+        $cache_key = 'guesty_cal_data_v5_' . md5($unit_id . '_' . $markup_pct);
+        $cached_payload = get_transient($cache_key);
+        if (false !== $cached_payload && is_array($cached_payload)) {
+            wp_send_json_success($cached_payload);
             return;
         }
 
@@ -676,6 +677,8 @@ class Guesty_ALC_Unit_Pages {
         $r2_end = (clone $today_dt)->modify('+360 days')->format('Y-m-d');
 
         $blocked_dates = [];
+        $daily_prices = [];
+        $cal_currency = 'CAD';
 
         // Full Calendar Check synced with Last Minute & Live Search logic
         $ranges = [
@@ -727,6 +730,18 @@ class Guesty_ALC_Unit_Pages {
                         if ($is_blocked) {
                             $blocked_dates[] = $norm_date;
                         }
+
+                        // Capture daily rate from the same calendar payload (with optional channel markup)
+                        $raw_price = isset($day['price']) ? (float)$day['price'] : (isset($day['basePrice']) ? (float)$day['basePrice'] : 0);
+                        if ($raw_price > 0) {
+                            if ($markup_pct > 0) {
+                                $raw_price = round($raw_price * (1 + ($markup_pct / 100)), 2);
+                            }
+                            $daily_prices[$norm_date] = $raw_price;
+                        }
+                        if (!empty($day['currency'])) {
+                            $cal_currency = (string)$day['currency'];
+                        }
                     }
                 }
             }
@@ -734,8 +749,14 @@ class Guesty_ALC_Unit_Pages {
 
         $blocked_dates = array_values(array_unique($blocked_dates));
         sort($blocked_dates);
-        set_transient($cache_key, $blocked_dates, 15 * MINUTE_IN_SECONDS);
-        wp_send_json_success(['blocked_dates' => $blocked_dates]);
+
+        $payload = [
+            'blocked_dates' => $blocked_dates,
+            'daily_prices'  => $daily_prices,
+            'currency'      => $cal_currency
+        ];
+        set_transient($cache_key, $payload, 15 * MINUTE_IN_SECONDS);
+        wp_send_json_success($payload);
     }
 
     public function render_unit_page() {
@@ -1197,19 +1218,56 @@ class Guesty_ALC_Unit_Pages {
             .flatpickr-day.gvs-turnaround-valid.nextMonthDay {
                 box-shadow: inset 0 0 0 2px rgba(0, 71, 142, 0.4) !important;
             }
-            .flatpickr-day.gvs-turnaround-blocked {
+            /* Only apply faded strikethrough to AVAILABLE non-turnaround days so booked yellow dates stay readable */
+            .flatpickr-day.gvs-turnaround-blocked:not(.flatpickr-disabled):not(.inRange):not(.selected):not(.startRange):not(.endRange) {
                 text-decoration: line-through !important;
-                opacity: 0.4 !important;
+                opacity: 0.45 !important;
                 cursor: not-allowed !important;
-            }
-            .flatpickr-day.gvs-turnaround-blocked:not(.inRange):not(.selected) {
                 background: transparent !important;
                 border-color: transparent !important;
+                color: #1d2327 !important;
+            }
+            .flatpickr-day.gvs-turnaround-blocked.flatpickr-disabled {
+                cursor: not-allowed !important;
+            }
+            /* Turnover Day: Check-out allowed on the check-in day of the next booking */
+            .flatpickr-day.gvs-checkout-only:not(.selected):not(.endRange) {
+                background: linear-gradient(135deg, <?php echo esc_attr($cal_avail); ?> 50%, <?php echo esc_attr($cal_unavail); ?> 50%) !important;
+                color: #1d2327 !important;
+                border-color: #00478e !important;
+                box-shadow: inset 0 0 0 2px #00478e !important;
+                font-weight: 700 !important;
+                cursor: pointer !important;
+                opacity: 1 !important;
+                text-decoration: none !important;
+            }
+            .flatpickr-day.gvs-checkout-only:not(.selected):not(.endRange):hover {
+                filter: brightness(0.95);
             }
 
-            /* High-Season Blocked Date Hover Tooltip */
+            /* Lower Inline Calendar: Strictly View-Only + Slight Fade on High-Season Restricted Days */
+            .gvs-cal-group .flatpickr-day {
+                cursor: default !important;
+                user-select: none !important;
+            }
+            .gvs-cal-group .flatpickr-day:hover:not(.flatpickr-disabled) {
+                background: <?php echo esc_attr($cal_avail); ?> !important;
+                color: #1d2327 !important;
+            }
+            .gvs-cal-group .flatpickr-day.gvs-turnday-cell:hover:not(.flatpickr-disabled) {
+                color: <?php echo esc_attr($cal_turnday); ?> !important;
+            }
+            .gvs-cal-group .flatpickr-day.gvs-inline-restricted:not(.flatpickr-disabled),
+            .gvs-cal-group .flatpickr-day.gvs-inline-restricted:not(.flatpickr-disabled):hover {
+                opacity: 0.58 !important;
+                background: #f8fafc !important;
+                border-color: #cbd5e1 !important;
+                color: #64748b !important;
+            }
+
+            /* Floating Hover Tooltip (Always Stacked Above Flatpickr) */
             #gvs-turnaround-tooltip {
-                position: fixed;
+                position: fixed !important;
                 transform: translate(-50%, -100%);
                 background-color: #1f2937;
                 color: #ffffff;
@@ -1219,11 +1277,16 @@ class Guesty_ALC_Unit_Pages {
                 font-weight: 500;
                 letter-spacing: 0.3px;
                 white-space: nowrap;
-                z-index: 999999;
+                z-index: 2147483647 !important;
                 pointer-events: none;
                 box-shadow: 0 4px 6px rgba(0, 0, 0, 0.15), 0 2px 4px rgba(0, 0, 0, 0.12);
                 opacity: 0;
+                visibility: hidden;
                 transition: opacity 0.12s ease;
+            }
+            #gvs-turnaround-tooltip.visible {
+                opacity: 1;
+                visibility: visible;
             }
             #gvs-turnaround-tooltip::after {
                 content: "";
@@ -1234,6 +1297,14 @@ class Guesty_ALC_Unit_Pages {
                 border-width: 6px;
                 border-style: solid;
                 border-color: #1f2937 transparent transparent transparent;
+            }
+            #gvs-turnaround-tooltip.tooltip-below {
+                transform: translate(-50%, 0);
+            }
+            #gvs-turnaround-tooltip.tooltip-below::after {
+                top: auto;
+                bottom: 100%;
+                border-color: transparent transparent #1f2937 transparent;
             }
             
             /* Specific Gap Settings for Sidebar Pop-up vs Inline Calendars */
@@ -1767,7 +1838,20 @@ class Guesty_ALC_Unit_Pages {
                 const turnaroundDaysByIndex = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
                 let targetDay = <?php echo ($turnday_index !== null) ? (int) $turnday_index : 'null'; ?>;
                 let mappedTurnaroundDay = <?php echo ($turnday_index !== null && $turnday_val !== '') ? json_encode($turnday_val) : 'null'; ?>;
-                let turnaroundInteractionsBound = false;
+
+                // Shared live calendar state (blocked nights + daily nightly prices)
+                let blockedSet = new Set();
+                let sortedBlocked = [];
+                let dailyPrices = {};
+                let calCurrency = 'CAD';
+
+                function toYMD(date) {
+                    if (!(date instanceof Date) || isNaN(date)) return '';
+                    const y = date.getFullYear();
+                    const m = String(date.getMonth() + 1).padStart(2, '0');
+                    const d = String(date.getDate()).padStart(2, '0');
+                    return `${y}-${m}-${d}`;
+                }
 
                 function isHighSeason(date) {
                     if (!(date instanceof Date) || isNaN(date)) return false;
@@ -1779,10 +1863,27 @@ class Guesty_ALC_Unit_Pages {
                         || (month === 9 && day <= 6);
                 }
 
-                function bindTurnaroundInteractions() {
-                    if (turnaroundInteractionsBound || targetDay === null || !mappedTurnaroundDay) return;
-                    turnaroundInteractionsBound = true;
+                function getNextBlockedAfter(startYmd) {
+                    if (!startYmd || !sortedBlocked.length) return null;
+                    for (let i = 0; i < sortedBlocked.length; i++) {
+                        if (sortedBlocked[i] > startYmd) return sortedBlocked[i];
+                    }
+                    return null;
+                }
 
+                function formatNightlyPrice(amount, curr) {
+                    let c = (currencySetting !== 'auto' && currencySetting !== 'hidden') ? currencySetting : (curr || 'CAD');
+                    const isWhole = Math.abs(amount - Math.round(amount)) < 0.005;
+                    return new Intl.NumberFormat(undefined, {
+                        style: 'currency',
+                        currency: c,
+                        minimumFractionDigits: isWhole ? 0 : 2,
+                        maximumFractionDigits: 2
+                    }).format(amount);
+                }
+
+                // Always bind calendar hover tooltips + click locks (works for both sidebar & lower inline calendar)
+                (function bindCalendarInteractions() {
                     let tooltip = document.getElementById('gvs-turnaround-tooltip');
                     if (!tooltip) {
                         tooltip = document.createElement('div');
@@ -1790,10 +1891,43 @@ class Guesty_ALC_Unit_Pages {
                         document.body.appendChild(tooltip);
                     }
 
-                    const hideTooltip = () => { tooltip.style.opacity = '0'; };
+                    const hideTooltip = () => {
+                        tooltip.classList.remove('visible', 'tooltip-below');
+                    };
+
+                    const showTooltipFor = (el, text) => {
+                        // Always keep tooltip as the final child of <body> so it stacks above Flatpickr
+                        if (document.body.lastElementChild !== tooltip) {
+                            document.body.appendChild(tooltip);
+                        }
+                        tooltip.style.zIndex = '2147483647';
+                        tooltip.textContent = text;
+
+                        const rect = el.getBoundingClientRect();
+                        tooltip.style.left = `${rect.left + rect.width / 2}px`;
+
+                        if (rect.top < 48) {
+                            tooltip.classList.add('tooltip-below');
+                            tooltip.style.top = `${rect.bottom + 8}px`;
+                        } else {
+                            tooltip.classList.remove('tooltip-below');
+                            tooltip.style.top = `${rect.top - 8}px`;
+                        }
+                        tooltip.classList.add('visible');
+                    };
 
                     const onBlockInteract = (event) => {
-                        const blockedDay = event.target.closest('.flatpickr-day.gvs-turnaround-blocked');
+                        // 1. Lower full availability calendar days are strictly view-only
+                        const inlineDay = event.target.closest('.gvs-cal-group .flatpickr-day');
+                        if (inlineDay) {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            event.stopImmediatePropagation();
+                            return;
+                        }
+
+                        // 2. Sidebar picker: block non-turnaround days in high season
+                        const blockedDay = event.target.closest('.flatpickr-calendar:not(.inline) .flatpickr-day.gvs-turnaround-blocked:not(.gvs-checkout-only)');
                         if (blockedDay) {
                             event.preventDefault();
                             event.stopPropagation();
@@ -1802,26 +1936,48 @@ class Guesty_ALC_Unit_Pages {
                     };
 
                     const onMouseOver = (event) => {
-                        const blockedDay = event.target.closest('.flatpickr-day.gvs-turnaround-blocked');
-                        if (!blockedDay) return;
+                        const dayEl = event.target.closest('.flatpickr-day');
+                        if (!dayEl) return;
 
-                        // Only show tooltip if NO dates are currently selected in this calendar
-                        const calendar = blockedDay.closest('.flatpickr-calendar');
-                        const hasSelection = calendar && calendar.querySelector('.flatpickr-day.selected, .flatpickr-day.startRange');
-                        if (hasSelection) {
-                            hideTooltip();
+                        // Case A: Lower inline view-only calendar -> show daily price on available dates
+                        if (dayEl.closest('.gvs-cal-group')) {
+                            if (dayEl.classList.contains('flatpickr-disabled') || currencySetting === 'hidden') {
+                                hideTooltip();
+                                return;
+                            }
+                            const ymd = toYMD(dayEl.dateObj);
+                            const price = ymd ? dailyPrices[ymd] : null;
+                            if (typeof price === 'number' && price > 0) {
+                                showTooltipFor(dayEl, `${formatNightlyPrice(price, calCurrency)} / night`);
+                            } else {
+                                hideTooltip();
+                            }
                             return;
                         }
 
-                        const rect = blockedDay.getBoundingClientRect();
-                        tooltip.textContent = `Check in must start on a ${mappedTurnaroundDay}`;
-                        tooltip.style.left = `${rect.left + rect.width / 2}px`;
-                        tooltip.style.top = `${rect.top - 8}px`;
-                        tooltip.style.opacity = '1';
+                        // Case B: Sidebar booking picker -> checkout-only turnover day tooltip
+                        if (dayEl.classList.contains('gvs-checkout-only')) {
+                            showTooltipFor(dayEl, 'Check-out available');
+                            return;
+                        }
+
+                        // Case C: Sidebar booking picker -> high-season non-turnaround restriction tooltip
+                        if (dayEl.classList.contains('gvs-turnaround-blocked') && !dayEl.classList.contains('flatpickr-disabled') && mappedTurnaroundDay) {
+                            const calendar = dayEl.closest('.flatpickr-calendar');
+                            const hasSelection = calendar && calendar.querySelector('.flatpickr-day.selected, .flatpickr-day.startRange');
+                            if (hasSelection) {
+                                hideTooltip();
+                                return;
+                            }
+                            showTooltipFor(dayEl, `Check in must start on a ${mappedTurnaroundDay}`);
+                            return;
+                        }
+
+                        hideTooltip();
                     };
 
                     const onMouseOut = (event) => {
-                        if (event.target.closest('.flatpickr-day.gvs-turnaround-blocked')) {
+                        if (event.target.closest('.flatpickr-day')) {
                             hideTooltip();
                         }
                     };
@@ -1832,13 +1988,12 @@ class Guesty_ALC_Unit_Pages {
                     document.addEventListener('click', onBlockInteract, true);
                     document.addEventListener('mouseover', onMouseOver, true);
                     document.addEventListener('mouseout', onMouseOut, true);
+                    document.addEventListener('keydown', hideTooltip, true);
                     window.addEventListener('scroll', hideTooltip, true);
-                }
+                })();
 
                 function renderTurnaroundUI() {
                     if (targetDay === null || !mappedTurnaroundDay) return;
-
-                    bindTurnaroundInteractions();
 
                     // Ensure the weekly turnaround notice banner is present inside the booking widget
                     const widgetContainer = document.querySelector('.gvs-booking-widget');
@@ -1865,11 +2020,8 @@ class Guesty_ALC_Unit_Pages {
                     if (fpInline2) fpInline2.redraw();
                 }
 
-                // Activate immediately if PHP already resolved the turnaround day;
-                // otherwise fall back to the WordPress custom fields proxy
-                if (targetDay !== null && mappedTurnaroundDay) {
-                    bindTurnaroundInteractions();
-                } else {
+                // Fallback to the WordPress custom fields proxy if PHP did not resolve the turnaround day
+                if (targetDay === null || !mappedTurnaroundDay) {
                     fetch(`${ajaxUrl}?action=guesty_proxy_custom_fields&id=${encodeURIComponent(unitId)}`)
                         .then(res => res.json())
                         .then(data => {
@@ -2002,6 +2154,38 @@ class Guesty_ALC_Unit_Pages {
 
                 // Initialize Flatpickr immediately for instant responsiveness
                 loadUnitFlatpickr(() => {
+                    // Dynamic disable rule for the Sidebar Booking Picker:
+                    // Allows selecting the first booked night after check-in as a same-day check-out date
+                    const sidebarDisableFn = function(date) {
+                        const ymd = toYMD(date);
+                        const isBooked = blockedSet.has(ymd);
+
+                        if (fp && fp.selectedDates && fp.selectedDates.length === 1) {
+                            const startYmd = toYMD(fp.selectedDates[0]);
+                            const nextBlocked = getNextBlockedAfter(startYmd);
+                            if (nextBlocked) {
+                                // Allow checking out on the check-in day of the next booking (unless restricted by high-season turnaround)
+                                if (ymd === nextBlocked) {
+                                    if (targetDay !== null && isHighSeason(date) && date.getDay() !== targetDay) {
+                                        return true;
+                                    }
+                                    return false;
+                                }
+                                // Disallow selecting a check-out past an intervening booked week
+                                if (ymd > nextBlocked) return true;
+                            }
+                        } else if (fp && fp.selectedDates && fp.selectedDates.length === 2) {
+                            const startYmd = toYMD(fp.selectedDates[0]);
+                            const endYmd = toYMD(fp.selectedDates[1]);
+                            const nextBlocked = getNextBlockedAfter(startYmd);
+                            if (nextBlocked && ymd === nextBlocked && endYmd === nextBlocked) {
+                                return false;
+                            }
+                        }
+
+                        return isBooked;
+                    };
+
                     // 1. Sidebar Booking Picker
                     fp = flatpickr(fpAnchor, {
                         mode: "range",
@@ -2011,26 +2195,54 @@ class Guesty_ALC_Unit_Pages {
                         disableMobile: true,
                         positionElement: trigger,
                         position: "auto right",
-                        disable: [],
+                        disable: [sidebarDisableFn],
                         onChange: function(selectedDates, dateStr, instance) {
                             errorMsg.style.display = 'none';
                             if (selectedDates.length === 1) {
-                                checkin.value = instance.formatDate(selectedDates[0], "Y-m-d");
+                                const startYmd = instance.formatDate(selectedDates[0], "Y-m-d");
+                                // Safety guard: never allow starting a new check-in on an already-booked night
+                                if (blockedSet.has(startYmd)) {
+                                    instance.clear();
+                                    return;
+                                }
+                                checkin.value = startYmd;
                                 checkout.value = '';
                                 disableBookBtn();
+                                instance.redraw();
                             } else if (selectedDates.length === 2) {
                                 checkin.value = instance.formatDate(selectedDates[0], "Y-m-d");
                                 checkout.value = instance.formatDate(selectedDates[1], "Y-m-d");
-                                fetchQuoteData(); 
+                                instance.redraw();
+                                fetchQuoteData();
                             } else {
                                 checkin.value = '';
                                 checkout.value = '';
                                 disableBookBtn();
+                                instance.redraw();
                             }
                         },
+                        onClose: function() {
+                            const tip = document.getElementById('gvs-turnaround-tooltip');
+                            if (tip) tip.classList.remove('visible', 'tooltip-below');
+                        },
                         onDayCreate: function(dObj, dStr, fpInst, dayElem) {
-                            if (targetDay !== null && isHighSeason(dayElem.dateObj)) {
-                                if (dayElem.dateObj.getDay() === targetDay) {
+                            const date = dayElem.dateObj;
+                            const ymd = toYMD(date);
+
+                            // Highlight checkout-eligible turnover day when a check-in date is actively selected
+                            if (fpInst.selectedDates && fpInst.selectedDates.length === 1) {
+                                const startYmd = toYMD(fpInst.selectedDates[0]);
+                                const nextBlocked = getNextBlockedAfter(startYmd);
+                                if (nextBlocked && ymd === nextBlocked) {
+                                    const restrictedCheckout = (targetDay !== null && isHighSeason(date) && date.getDay() !== targetDay);
+                                    if (!restrictedCheckout) {
+                                        dayElem.classList.add('gvs-checkout-only');
+                                    }
+                                }
+                            }
+
+                            if (targetDay !== null && isHighSeason(date)) {
+                                if (date.getDay() === targetDay) {
                                     dayElem.classList.add('gvs-turnaround-valid');
                                 } else {
                                     dayElem.classList.add('gvs-turnaround-blocked');
@@ -2039,7 +2251,7 @@ class Guesty_ALC_Unit_Pages {
                         }
                     });
 
-                    // 2. Full Dual 6-Month Display Calendar
+                    // 2. Full Dual 6-Month Display Calendar (View-Only)
                     if (fpInlineAnchor1 && fpInlineAnchor2) {
                         const monthsPerInstance = window.innerWidth > 900 ? 3 : (window.innerWidth > 600 ? 2 : 1);
                         
@@ -2056,8 +2268,12 @@ class Guesty_ALC_Unit_Pages {
                             disable: [],
                             onChange: function(selectedDates, dateStr, instance) { instance.clear(); },
                             onDayCreate: function(dObj, dStr, fpInst, dayElem) {
-                                if (targetDay !== null && isHighSeason(dayElem.dateObj) && dayElem.dateObj.getDay() === targetDay) {
-                                    dayElem.classList.add('gvs-turnday-cell');
+                                if (targetDay !== null && isHighSeason(dayElem.dateObj)) {
+                                    if (dayElem.dateObj.getDay() === targetDay) {
+                                        dayElem.classList.add('gvs-turnday-cell');
+                                    } else {
+                                        dayElem.classList.add('gvs-inline-restricted');
+                                    }
                                 }
                             }
                         };
@@ -2089,7 +2305,7 @@ class Guesty_ALC_Unit_Pages {
 
                     trigger.addEventListener('click', () => { if (!fp.isOpen) fp.open(); });
 
-                    // Silently stream in blocked dates from cached endpoint and apply to both calendars
+                    // Silently stream in blocked dates + daily prices from cached endpoint and apply to both calendars
                     const calFormData = new URLSearchParams();
                     calFormData.append('action', 'guesty_get_unit_calendar');
                     calFormData.append('nonce', '<?php echo wp_create_nonce("guesty_unit_ajax_nonce"); ?>');
@@ -2098,10 +2314,21 @@ class Guesty_ALC_Unit_Pages {
                     fetch(ajaxUrl, { method: 'POST', body: calFormData, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } })
                         .then(res => res.json())
                         .then(res => {
-                            if (res.success && res.data && res.data.blocked_dates) {
-                                if (fp) fp.set('disable', res.data.blocked_dates);
-                                if (fpInline1) fpInline1.set('disable', res.data.blocked_dates);
-                                if (fpInline2) fpInline2.set('disable', res.data.blocked_dates);
+                            if (res.success && res.data) {
+                                const blocks = Array.isArray(res.data.blocked_dates) ? res.data.blocked_dates : [];
+                                blockedSet = new Set(blocks);
+                                sortedBlocked = blocks.slice().sort();
+
+                                if (res.data.daily_prices && typeof res.data.daily_prices === 'object') {
+                                    dailyPrices = res.data.daily_prices;
+                                }
+                                if (res.data.currency) {
+                                    calCurrency = res.data.currency;
+                                }
+
+                                if (fp) fp.redraw();
+                                if (fpInline1) fpInline1.set('disable', blocks);
+                                if (fpInline2) fpInline2.set('disable', blocks);
                             }
                         })
                         .catch(() => console.warn('Could not refresh live calendar blocks.'));
