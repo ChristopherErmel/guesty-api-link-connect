@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Guesty API Link Connect - Unit Pages
  * Description: Add-on for Guesty API Link Connect. Automatically generates dedicated, SEO-friendly landing pages with real-time calendar validation for each imported unit.
- * Version: 4.35.1
+ * Version: 4.36.0
  * Author: Christopher E
  */
 
@@ -241,6 +241,7 @@ class Guesty_ALC_Unit_Pages {
                 { selector: '.gvs-cal-group', desc: 'The wrappers for the individual 3-month calendar instances.' },
                 { selector: '.gvs-booking-widget', desc: 'The sticky booking form contained in the right sidebar.' },
                 { selector: '.gvs-bw-btn', desc: 'The main "Book" button in the widget.' },
+                { selector: '#custom-turnaround-notice', desc: 'The high-season weekly turnaround cycle notice box inside the booking widget.' },
                 { selector: '.gvs-quote-grid', desc: 'The 4-column breakdown grid (Check In, Out, Nights, Guests).' },
                 { selector: '.gvs-quote-total', desc: 'The bold final Total row inside the quote breakdown.' }
             ];
@@ -831,10 +832,8 @@ class Guesty_ALC_Unit_Pages {
         $show_custom_fields = get_option('guesty_unit_show_custom_fields', 'yes') === 'yes';
         $show_full_calendar = get_option('guesty_unit_show_full_calendar', 'yes') === 'yes';
 
-        // Check if we need to ping the API for extended data payload
-        $fetch_full_data = $show_space || $show_access || $show_notes || $show_neighborhood || $show_transit || $show_house_rules || $show_interaction || $show_cancel_policy || $show_directions || $show_custom_fields || $show_min_max_nights || $show_beds || $show_full_calendar;
-        
-        $full = $fetch_full_data ? $this->get_full_listing($property['id']) : [];
+        // Always load cached full listing data (24h transient) so custom fields & turnaround day are available immediately
+        $full = $this->get_full_listing($property['id']);
 
         $public_desc = $full['publicDescription'] ?? [];
         $terms = $full['terms'] ?? [];
@@ -848,21 +847,65 @@ class Guesty_ALC_Unit_Pages {
         $minNights = $terms['minNights'] ?? '';
         $maxNights = $terms['maxNights'] ?? '';
 
-        // Extract Turnday logic safely checking varying API formats
+        // Extract High-Season Turnaround Day (primary: Guesty custom field ID 6a4e6a74b118f40015606e46 -> 0-6)
+        $turnaround_field_id = '6a4e6a74b118f40015606e46';
+        $days_by_index = [
+            '0' => 'Sunday',
+            '1' => 'Monday',
+            '2' => 'Tuesday',
+            '3' => 'Wednesday',
+            '4' => 'Thursday',
+            '5' => 'Friday',
+            '6' => 'Saturday'
+        ];
+        $days_by_name = [
+            'sunday' => 0, 'sun' => 0,
+            'monday' => 1, 'mon' => 1,
+            'tuesday' => 2, 'tue' => 2,
+            'wednesday' => 3, 'wed' => 3,
+            'thursday' => 4, 'thu' => 4,
+            'friday' => 5, 'fri' => 5,
+            'saturday' => 6, 'sat' => 6
+        ];
+
         $turnday_val = '';
-        if (!empty($custom_fields)) {
-            if (is_array($custom_fields)) {
+        $turnday_index = null;
+
+        if (!empty($custom_fields) && is_array($custom_fields)) {
+            // Pass 1: Match exact Guesty Turnaround Custom Field ID
+            foreach ($custom_fields as $v) {
+                if (is_array($v) && isset($v['fieldId']) && (string)$v['fieldId'] === $turnaround_field_id) {
+                    $raw_val = isset($v['value']) ? trim((string)$v['value']) : '';
+                    if ($raw_val !== '' && isset($days_by_index[$raw_val])) {
+                        $turnday_index = (int) $raw_val;
+                        $turnday_val = $days_by_index[$raw_val];
+                    } elseif ($raw_val !== '' && isset($days_by_name[strtolower($raw_val)])) {
+                        $turnday_index = $days_by_name[strtolower($raw_val)];
+                        $turnday_val = $days_by_index[(string)$turnday_index];
+                    }
+                    break;
+                }
+            }
+
+            // Pass 2: Fallback to matching by custom field name/key
+            if ($turnday_index === null) {
                 foreach ($custom_fields as $k => $v) {
                     if (is_array($v)) {
                         $name = strtolower(trim($v['name'] ?? ($v['title'] ?? '')));
-                        $val = trim($v['value'] ?? '');
+                        $val = isset($v['value']) ? trim((string)$v['value']) : '';
                     } else {
                         $name = strtolower(trim((string)$k));
                         $val = trim((string)$v);
                     }
-                    
-                    if (strpos($name, 'turn') !== false || strpos($name, 'check-in day') !== false || strpos($name, 'checkin day') !== false || strpos($name, 'changeover') !== false) {
-                        $turnday_val = ucfirst(strtolower($val));
+
+                    if ($val !== '' && (strpos($name, 'turn') !== false || strpos($name, 'check-in day') !== false || strpos($name, 'checkin day') !== false || strpos($name, 'changeover') !== false)) {
+                        if (isset($days_by_index[$val])) {
+                            $turnday_index = (int) $val;
+                            $turnday_val = $days_by_index[$val];
+                        } elseif (isset($days_by_name[strtolower($val)])) {
+                            $turnday_index = $days_by_name[strtolower($val)];
+                            $turnday_val = $days_by_index[(string)$turnday_index];
+                        }
                         break;
                     }
                 }
@@ -1066,6 +1109,28 @@ class Guesty_ALC_Unit_Pages {
             .gvs-bw-btn { width: 100%; background: <?php echo esc_attr($btn_color); ?>; color: #fff; border: none; border-radius: 8px; padding: 14px; font-size: 16px; font-weight: 600; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px; }
             .gvs-bw-error { display: none; color: #dc2626; font-size: 13px; margin-bottom: 12px; text-align: center; font-weight: 500; }
 
+            /* High-Season Weekly Turnaround Notice */
+            #custom-turnaround-notice {
+                border: 2px solid #00478e;
+                background-color: rgba(0, 71, 142, 0.03);
+                color: #00478e;
+                padding: 14px 16px;
+                border-radius: 8px;
+                font-size: 13px;
+                font-weight: 500;
+                line-height: 1.4;
+                margin-top: 16px;
+                width: 100%;
+                box-sizing: border-box;
+                text-align: center;
+                opacity: 0;
+                animation: gvsNoticeFadeIn 0.8s ease-out forwards;
+            }
+            @keyframes gvsNoticeFadeIn {
+                from { opacity: 0; transform: translateY(-10px); }
+                to { opacity: 1; transform: translateY(0); }
+            }
+
             /* Universal Calendar Reset & Variables */
             .flatpickr-calendar { font-family: inherit !important; border-radius: 12px !important; box-shadow: 0 10px 25px rgba(0,0,0,0.1) !important; border: 1px solid #e2e8f0 !important; background: #fff !important; box-sizing: border-box !important; }
             .flatpickr-calendar:not(.inline) { width: max-content !important; padding: 24px 45px !important; }
@@ -1115,12 +1180,60 @@ class Guesty_ALC_Unit_Pages {
                 text-decoration: none !important; 
             }
             
-            /* Global Turnday Highlight Styles */
+            /* Global Turnday Highlight Styles (Inline Full Availability Calendar) */
             .flatpickr-day.gvs-turnday-cell { 
                 box-shadow: inset 0 0 0 2px <?php echo esc_attr($cal_turnday); ?> !important; color: <?php echo esc_attr($cal_turnday); ?> !important; font-weight: 700 !important; z-index: 2; border-color: <?php echo esc_attr($cal_turnday); ?> !important;
             }
             .flatpickr-day.flatpickr-disabled.gvs-turnday-cell { 
                 box-shadow: inset 0 0 0 2px <?php echo esc_attr($cal_turnday); ?> !important; color: #fff !important; border-color: <?php echo esc_attr($cal_turnday); ?> !important;
+            }
+
+            /* High-Season Turnaround Overlays (Sidebar Booking Picker: June 19 - Sept 6) */
+            .flatpickr-day.gvs-turnaround-valid {
+                box-shadow: inset 0 0 0 2px #00478e !important;
+            }
+            .flatpickr-day.gvs-turnaround-valid.flatpickr-disabled,
+            .flatpickr-day.gvs-turnaround-valid.prevMonthDay,
+            .flatpickr-day.gvs-turnaround-valid.nextMonthDay {
+                box-shadow: inset 0 0 0 2px rgba(0, 71, 142, 0.4) !important;
+            }
+            .flatpickr-day.gvs-turnaround-blocked {
+                text-decoration: line-through !important;
+                opacity: 0.4 !important;
+                cursor: not-allowed !important;
+            }
+            .flatpickr-day.gvs-turnaround-blocked:not(.inRange):not(.selected) {
+                background: transparent !important;
+                border-color: transparent !important;
+            }
+
+            /* High-Season Blocked Date Hover Tooltip */
+            #gvs-turnaround-tooltip {
+                position: fixed;
+                transform: translate(-50%, -100%);
+                background-color: #1f2937;
+                color: #ffffff;
+                padding: 8px 12px;
+                border-radius: 6px;
+                font-size: 13px;
+                font-weight: 500;
+                letter-spacing: 0.3px;
+                white-space: nowrap;
+                z-index: 999999;
+                pointer-events: none;
+                box-shadow: 0 4px 6px rgba(0, 0, 0, 0.15), 0 2px 4px rgba(0, 0, 0, 0.12);
+                opacity: 0;
+                transition: opacity 0.12s ease;
+            }
+            #gvs-turnaround-tooltip::after {
+                content: "";
+                position: absolute;
+                top: 100%;
+                left: 50%;
+                transform: translateX(-50%);
+                border-width: 6px;
+                border-style: solid;
+                border-color: #1f2937 transparent transparent transparent;
             }
             
             /* Specific Gap Settings for Sidebar Pop-up vs Inline Calendars */
@@ -1440,6 +1553,12 @@ class Guesty_ALC_Unit_Pages {
                         
                         <div id="gvs-bw-error" class="gvs-bw-error"></div>
                         <button type="button" id="gvs-unit-book-btn" class="gvs-bw-btn" disabled style="background: #cbd5e1; cursor: not-allowed;"><span class="gvs-bw-btn-text">Book</span></button>
+
+                        <?php if ($turnday_index !== null && $turnday_val !== ''): ?>
+                        <div id="custom-turnaround-notice">
+                            This cottage has a weekly rental cycle of <strong style="margin: 0 4px;"><?php echo esc_html($turnday_val); ?> to <?php echo esc_html($turnday_val); ?></strong> during the high season.
+                        </div>
+                        <?php endif; ?>
                     </div>
                 </div>
             </div> <!-- End Main Content Grid -->
@@ -1464,11 +1583,11 @@ class Guesty_ALC_Unit_Pages {
                         <div class="gvs-cal-group" id="gvs-cal-part-2-wrap"><input type="text" id="gvs-cal-part-2" style="display:none;"></div>
                     </div>
                     
-                    <div class="gvs-calendar-legend">
+                    <div class="gvs-calendar-legend" id="gvs-calendar-legend">
                         <div class="gvs-legend-item"><span class="gvs-legend-box available"></span> Available</div>
                         <div class="gvs-legend-item"><span class="gvs-legend-box unavailable"></span> Not Available</div>
                         <?php if ($turnday_val): ?>
-                        <div class="gvs-legend-item"><span class="gvs-legend-box turnday"></span> <?php echo esc_html(substr($turnday_val, 0, 3) . ' - ' . substr($turnday_val, 0, 3)); ?></div>
+                        <div class="gvs-legend-item" id="gvs-legend-turnday"><span class="gvs-legend-box turnday"></span> <?php echo esc_html(substr($turnday_val, 0, 3) . ' - ' . substr($turnday_val, 0, 3)); ?></div>
                         <?php endif; ?>
                     </div>
                     <?php
@@ -1621,6 +1740,8 @@ class Guesty_ALC_Unit_Pages {
 
                 const primaryBtnColor = '<?php echo esc_js($btn_color); ?>';
                 const currencySetting = '<?php echo esc_js($currency_mode); ?>';
+                const ajaxUrl = <?php echo json_encode(admin_url('admin-ajax.php')); ?>;
+                const unitId = <?php echo json_encode($property['id']); ?>;
 
                 const urlParams = new URLSearchParams(window.location.search);
                 const preCheckin = urlParams.get('gvs_checkin');
@@ -1636,15 +1757,135 @@ class Guesty_ALC_Unit_Pages {
                 fpAnchor.type = 'text'; fpAnchor.style.position = 'absolute'; fpAnchor.style.visibility = 'hidden'; fpAnchor.style.width = '0'; fpAnchor.style.height = '0';
                 checkin.parentNode.appendChild(fpAnchor);
                 
-                // Expose targetDay mapping globally so both sidebar and inline calendars catch it
+                // Expose turnaround day state so both sidebar and inline calendars stay in sync
                 let fpInline1 = null;
                 let fpInline2 = null;
                 const fpInlineAnchor1 = document.getElementById('gvs-cal-part-1');
                 const fpInlineAnchor2 = document.getElementById('gvs-cal-part-2');
 
-                const turnDayString = '<?php echo esc_js($turnday_val); ?>'.toLowerCase().trim();
-                const daysMap = { 'sunday': 0, 'monday': 1, 'tuesday': 2, 'wednesday': 3, 'thursday': 4, 'friday': 5, 'saturday': 6, 'sun':0, 'mon':1, 'tue':2, 'wed':3, 'thu':4, 'fri':5, 'sat':6 };
-                const targetDay = daysMap[turnDayString];
+                const turnaroundFieldId = '6a4e6a74b118f40015606e46';
+                const turnaroundDaysByIndex = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+                let targetDay = <?php echo ($turnday_index !== null) ? (int) $turnday_index : 'null'; ?>;
+                let mappedTurnaroundDay = <?php echo ($turnday_index !== null && $turnday_val !== '') ? json_encode($turnday_val) : 'null'; ?>;
+                let turnaroundInteractionsBound = false;
+
+                function isHighSeason(date) {
+                    if (!(date instanceof Date) || isNaN(date)) return false;
+                    const month = date.getMonth() + 1; // 1–12
+                    const day = date.getDate();        // 1–31
+                    return (month === 6 && day >= 19)
+                        || month === 7
+                        || month === 8
+                        || (month === 9 && day <= 6);
+                }
+
+                function bindTurnaroundInteractions() {
+                    if (turnaroundInteractionsBound || targetDay === null || !mappedTurnaroundDay) return;
+                    turnaroundInteractionsBound = true;
+
+                    let tooltip = document.getElementById('gvs-turnaround-tooltip');
+                    if (!tooltip) {
+                        tooltip = document.createElement('div');
+                        tooltip.id = 'gvs-turnaround-tooltip';
+                        document.body.appendChild(tooltip);
+                    }
+
+                    const hideTooltip = () => { tooltip.style.opacity = '0'; };
+
+                    const onBlockInteract = (event) => {
+                        const blockedDay = event.target.closest('.flatpickr-day.gvs-turnaround-blocked');
+                        if (blockedDay) {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            event.stopImmediatePropagation();
+                        }
+                    };
+
+                    const onMouseOver = (event) => {
+                        const blockedDay = event.target.closest('.flatpickr-day.gvs-turnaround-blocked');
+                        if (!blockedDay) return;
+
+                        // Only show tooltip if NO dates are currently selected in this calendar
+                        const calendar = blockedDay.closest('.flatpickr-calendar');
+                        const hasSelection = calendar && calendar.querySelector('.flatpickr-day.selected, .flatpickr-day.startRange');
+                        if (hasSelection) {
+                            hideTooltip();
+                            return;
+                        }
+
+                        const rect = blockedDay.getBoundingClientRect();
+                        tooltip.textContent = `Check in must start on a ${mappedTurnaroundDay}`;
+                        tooltip.style.left = `${rect.left + rect.width / 2}px`;
+                        tooltip.style.top = `${rect.top - 8}px`;
+                        tooltip.style.opacity = '1';
+                    };
+
+                    const onMouseOut = (event) => {
+                        if (event.target.closest('.flatpickr-day.gvs-turnaround-blocked')) {
+                            hideTooltip();
+                        }
+                    };
+
+                    document.addEventListener('pointerdown', onBlockInteract, true);
+                    document.addEventListener('mousedown', onBlockInteract, true);
+                    document.addEventListener('touchstart', onBlockInteract, true);
+                    document.addEventListener('click', onBlockInteract, true);
+                    document.addEventListener('mouseover', onMouseOver, true);
+                    document.addEventListener('mouseout', onMouseOut, true);
+                    window.addEventListener('scroll', hideTooltip, true);
+                }
+
+                function renderTurnaroundUI() {
+                    if (targetDay === null || !mappedTurnaroundDay) return;
+
+                    bindTurnaroundInteractions();
+
+                    // Ensure the weekly turnaround notice banner is present inside the booking widget
+                    const widgetContainer = document.querySelector('.gvs-booking-widget');
+                    if (widgetContainer && !document.getElementById('custom-turnaround-notice')) {
+                        const noticeBlock = document.createElement('div');
+                        noticeBlock.id = 'custom-turnaround-notice';
+                        noticeBlock.innerHTML = `This cottage has a weekly rental cycle of <strong style="margin: 0 4px;">${mappedTurnaroundDay} to ${mappedTurnaroundDay}</strong> during the high season.`;
+                        widgetContainer.appendChild(noticeBlock);
+                    }
+
+                    // Ensure the inline availability calendar legend includes the turnaround day item
+                    const legendEl = document.getElementById('gvs-calendar-legend');
+                    if (legendEl && !document.getElementById('gvs-legend-turnday')) {
+                        const shortDay = mappedTurnaroundDay.slice(0, 3);
+                        const item = document.createElement('div');
+                        item.className = 'gvs-legend-item';
+                        item.id = 'gvs-legend-turnday';
+                        item.innerHTML = `<span class="gvs-legend-box turnday"></span> ${shortDay} - ${shortDay}`;
+                        legendEl.appendChild(item);
+                    }
+
+                    if (fp) fp.redraw();
+                    if (fpInline1) fpInline1.redraw();
+                    if (fpInline2) fpInline2.redraw();
+                }
+
+                // Activate immediately if PHP already resolved the turnaround day;
+                // otherwise fall back to the WordPress custom fields proxy
+                if (targetDay !== null && mappedTurnaroundDay) {
+                    bindTurnaroundInteractions();
+                } else {
+                    fetch(`${ajaxUrl}?action=guesty_proxy_custom_fields&id=${encodeURIComponent(unitId)}`)
+                        .then(res => res.json())
+                        .then(data => {
+                            if (!data || !data.success || !Array.isArray(data.customFields)) return;
+                            const field = data.customFields.find(f => f.fieldId === turnaroundFieldId);
+                            if (!field || field.value === undefined || field.value === null) return;
+
+                            const idx = parseInt(String(field.value).trim(), 10);
+                            if (!Number.isNaN(idx) && turnaroundDaysByIndex[idx]) {
+                                targetDay = idx;
+                                mappedTurnaroundDay = turnaroundDaysByIndex[idx];
+                                renderTurnaroundUI();
+                            }
+                        })
+                        .catch(() => console.warn('Could not fetch turnaround custom field from proxy.'));
+                }
 
                 function formatDateStr(dStr) {
                     const d = new Date(dStr + 'T00:00:00'); 
@@ -1691,14 +1932,14 @@ class Guesty_ALC_Unit_Pages {
                     const formData = new URLSearchParams();
                     formData.append('action', 'guesty_get_unit_quote');
                     formData.append('nonce', '<?php echo wp_create_nonce("guesty_unit_ajax_nonce"); ?>');
-                    formData.append('unit_id', '<?php echo esc_js($property['id']); ?>');
+                    formData.append('unit_id', unitId);
                     formData.append('check_in', checkin.value);
                     formData.append('check_out', checkout.value);
                     formData.append('guests', guests.value);
                     if (couponInput.value.trim() !== '') formData.append('coupon', couponInput.value.trim());
 
                     try {
-                        const response = await fetch("<?php echo admin_url('admin-ajax.php'); ?>", { method: 'POST', body: formData, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
+                        const response = await fetch(ajaxUrl, { method: 'POST', body: formData, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
                         const result = await response.json();
                         
                         if (result.success && result.data && result.data.quote) {
@@ -1788,8 +2029,12 @@ class Guesty_ALC_Unit_Pages {
                             }
                         },
                         onDayCreate: function(dObj, dStr, fpInst, dayElem) {
-                            if (targetDay !== undefined && dayElem.dateObj.getDay() === targetDay) {
-                                dayElem.classList.add('gvs-turnday-cell');
+                            if (targetDay !== null && isHighSeason(dayElem.dateObj)) {
+                                if (dayElem.dateObj.getDay() === targetDay) {
+                                    dayElem.classList.add('gvs-turnaround-valid');
+                                } else {
+                                    dayElem.classList.add('gvs-turnaround-blocked');
+                                }
                             }
                         }
                     });
@@ -1811,7 +2056,7 @@ class Guesty_ALC_Unit_Pages {
                             disable: [],
                             onChange: function(selectedDates, dateStr, instance) { instance.clear(); },
                             onDayCreate: function(dObj, dStr, fpInst, dayElem) {
-                                if (targetDay !== undefined && dayElem.dateObj.getDay() === targetDay) {
+                                if (targetDay !== null && isHighSeason(dayElem.dateObj) && dayElem.dateObj.getDay() === targetDay) {
                                     dayElem.classList.add('gvs-turnday-cell');
                                 }
                             }
@@ -1848,9 +2093,9 @@ class Guesty_ALC_Unit_Pages {
                     const calFormData = new URLSearchParams();
                     calFormData.append('action', 'guesty_get_unit_calendar');
                     calFormData.append('nonce', '<?php echo wp_create_nonce("guesty_unit_ajax_nonce"); ?>');
-                    calFormData.append('unit_id', '<?php echo esc_js($property['id']); ?>');
+                    calFormData.append('unit_id', unitId);
 
-                    fetch("<?php echo admin_url('admin-ajax.php'); ?>", { method: 'POST', body: calFormData, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } })
+                    fetch(ajaxUrl, { method: 'POST', body: calFormData, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } })
                         .then(res => res.json())
                         .then(res => {
                             if (res.success && res.data && res.data.blocked_dates) {
